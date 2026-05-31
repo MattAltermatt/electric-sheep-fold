@@ -59,8 +59,13 @@ recreate them.
   (`size/XS`…`size/XL`); deferred work gets `deferred`. Reference issues by
   `#N`. Legacy `[ESF-NNN]` IDs are preserved in each migrated issue body and
   in git history, but new work uses `#N` — **do not invent new `ESF-` IDs.**
-- **No milestones.** ESF is a wake-on-demand corpus archive on ISO-date
-  release tags; issues are flat and labelled, not bucketed.
+- **Milestones — only for schema-version bumps.** Opportunistic ISO-date
+  snapshot releases stay flat (labels are enough). When multiple issues
+  must ship together as a coherent target — typically a `_schema_version`
+  bump that downstream consumers (pyr3) need to read atomically — open a
+  milestone named after the schema target (e.g. `index v0.7`) and a
+  matching label (`index-v0.7`) so the bundle is queryable post-close.
+  Wake-on-demand cadence still applies; no due dates.
 - **Ship history → [GitHub Releases](https://github.com/MattAltermatt/electric-sheep-fold/releases)**
   (post-2026-05-29 onward). Pre-migration history is frozen in
   [HISTORY.md](HISTORY.md) (kept in-repo for provenance).
