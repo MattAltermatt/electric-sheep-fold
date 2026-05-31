@@ -107,5 +107,6 @@ unzip -p gen-244.zip electricsheep.244.42746.flam3
 `v0.4.x` Releases will continue extending live gens 247 + 248 as
 `sheep-fold fetch-all` finds new flames. The corpus shape is now stable
 for the foreseeable future; future iteration is on index ergonomics
-(SQLite layer, incremental rebuild) and compression options (7z artifact
-alternative — see [BACKLOG](https://github.com/MattAltermatt/electric-sheep-fold/blob/main/BACKLOG.md)).
+(incremental rebuild — [#7](https://github.com/MattAltermatt/electric-sheep-fold/issues/7))
+and release-build memory streaming
+([#11](https://github.com/MattAltermatt/electric-sheep-fold/issues/11)).

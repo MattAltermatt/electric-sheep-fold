@@ -1,6 +1,16 @@
-# 📝 Changelog
+# 📋 electric-sheep-fold History — pre-migration ship log (frozen)
 
-> **Release model:** corpus snapshots tagged by ISO build date
+**This file is the frozen pre-migration ship history (2026-05-19 → 2026-05-29).**
+As of the 2026-05-31 pivot to GitHub Issues, electric-sheep-fold no longer
+maintains a hand-written changelog: **post-migration release notes live in
+[GitHub Releases](https://github.com/MattAltermatt/electric-sheep-fold/releases)**,
+and open work lives in [GitHub Issues](https://github.com/MattAltermatt/electric-sheep-fold/issues)
+(labelled by type + size; no milestones). This file is kept in-repo so the
+pre-migration provenance — what was built, why, and in what order — stays in
+`git`, not on a platform that could disappear. It is append-frozen; nothing
+below changes.
+
+> **Release model (historical):** corpus snapshots tagged by ISO build date
 > (`YYYY-MM-DD`) — no semver. Each release is a self-contained snapshot
 > of the corpus + tooling at a point in time. The 2026-05-23 entry below
 > is the first under this convention; prior entries (v0.1–v0.3) kept

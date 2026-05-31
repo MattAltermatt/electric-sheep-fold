@@ -38,19 +38,35 @@ index in sync with the corpus.
 - **CI gates `main`:** every push / PR runs `ruff` + `mypy` + `pytest` across
   Python 3.11–3.13 (`.github/workflows/ci.yml`); `main` is branch-protected to
   require them (admin can still direct-push). Run all three locally before pushing.
-- **Docs are ship dependencies:** README, VISION, ROADMAP, CHANGELOG, BACKLOG all
-  track code. Update in the same commit as the code they describe.
-- **Task tracking (pyr3-style):** every open task carries an `[ESF-NNN]` ID in
-  [BACKLOG.md](BACKLOG.md) with flags `category · size · sigil · status`. Bump the
-  Next-ID pointer at the top when filing; never reuse an ID, even for shipped/
-  removed work. Shipped tickets move to [CHANGELOG.md](CHANGELOG.md); phase
-  narrative lives in [ROADMAP.md](ROADMAP.md).
+- **Docs are ship dependencies:** README, VISION, CLAUDE all track code.
+  Update in the same commit as the code they describe.
 - **Releases tagged by ISO build date** (`YYYY-MM-DD`), not semver. This is
   a corpus archive woken occasionally to fetch more sheep + ship; each
   release is a snapshot in time. Tag = same date stamped into artifact
   filenames (`corpus-all-{date}.tar.xz`, `gen-{N}-{date}.zip`). Title
   format: `"Corpus snapshot YYYY-MM-DD"` optionally suffixed with notable
   changes. Pre-v0.4 tags (v0.1–v0.3) stay on semver as historical markers.
+
+## Planning lives in GitHub (2026-05-31 pivot)
+
+Open work and ship history all live on GitHub now — **not** in markdown docs.
+The old `ROADMAP.md` / `BACKLOG.md` / `CHANGELOG.md` triad was retired; do not
+recreate them.
+
+- **Open tasks → [GitHub Issues](https://github.com/MattAltermatt/electric-sheep-fold/issues).**
+  Each issue carries a **type label** (`feat` · `bug` · `chore` · `infra` ·
+  `docs` · `test` · `cli` · `perf` · `security`) and a **size label**
+  (`size/XS`…`size/XL`); deferred work gets `deferred`. Reference issues by
+  `#N`. Legacy `[ESF-NNN]` IDs are preserved in each migrated issue body and
+  in git history, but new work uses `#N` — **do not invent new `ESF-` IDs.**
+- **No milestones.** ESF is a wake-on-demand corpus archive on ISO-date
+  release tags; issues are flat and labelled, not bucketed.
+- **Ship history → [GitHub Releases](https://github.com/MattAltermatt/electric-sheep-fold/releases)**
+  (post-2026-05-29 onward). Pre-migration history is frozen in
+  [HISTORY.md](HISTORY.md) (kept in-repo for provenance).
+- **In-repo docs that survive:** `VISION.md` · `CLAUDE.md` · `README.md`
+  (+ `HISTORY.md`, `LICENSE`, `SECURITY.md`). These still track code. No
+  more six-doc sync dance.
 
 ## Invariants (load-bearing)
 

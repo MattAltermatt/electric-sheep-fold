@@ -135,12 +135,15 @@ for the archive (modest cross-gen parallelism OK). Identifiable User-Agent;
 sticky-404 memory (`corpus/{gen}/missing.txt`) so we never re-probe known
 gaps. The full politeness contract is documented in [CLAUDE.md](CLAUDE.md).
 
-## Docs
+## Docs & planning
 
-- [VISION.md](VISION.md) — why this corpus exists
-- [ROADMAP.md](ROADMAP.md) — shipped phases + planned Releases
-- [docs/operations.md](docs/operations.md) — day-to-day runbook (daemon start/stop, release build, common gotchas)
-- [CHANGELOG.md](CHANGELOG.md) · [BACKLOG.md](BACKLOG.md) · [CLAUDE.md](CLAUDE.md)
+Open work and ship history live on GitHub (since the 2026-05-31 pivot):
+
+- [**Issues**](https://github.com/MattAltermatt/electric-sheep-fold/issues) — the task registry, labelled by type + size
+- [**Releases**](https://github.com/MattAltermatt/electric-sheep-fold/releases) — ship notes + dated corpus snapshots
+- [HISTORY.md](HISTORY.md) — frozen pre-migration ship log (2026-05-19 → 2026-05-29)
+
+In-repo docs: [VISION.md](VISION.md) · [CLAUDE.md](CLAUDE.md) · [SECURITY.md](SECURITY.md) · [docs/operations.md](docs/operations.md) — day-to-day runbook
 
 ## License
 

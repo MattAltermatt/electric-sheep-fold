@@ -1,8 +1,8 @@
 # 🛠️ Operations runbook
 
 Day-to-day tasks for the corpus + the `sheep-fold` toolchain. This is the
-**how-do-I-...** doc; design rationale lives in [VISION](../VISION.md) and
-[ROADMAP](../ROADMAP.md).
+**how-do-I-...** doc; design rationale lives in [VISION](../VISION.md), and
+open work lives in [GitHub Issues](https://github.com/MattAltermatt/electric-sheep-fold/issues).
 
 All commands assume `cwd` is the repository root.
 
@@ -263,8 +263,9 @@ non-obvious), no `Co-Authored-By` trailer, identity is set
   above if the script doesn't actually start the chain.
 - **Sticky-404 is sticky.** Once an id is in `missing.txt`, the daemon
   will never re-probe it. If ES ever changes numbering semantics
-  (currently append-only — gaps stay gaps), the `--retry-missing`
-  flag in the BACKLOG would be needed.
+  (currently append-only — gaps stay gaps), the `--retry-missing` flag
+  tracked in [issue #6](https://github.com/MattAltermatt/electric-sheep-fold/issues/6)
+  would be needed.
 - **Local archive layout differs from corpus layout.** A local source mirror
   may use stripped filenames (no `electricsheep.247.` prefix); the importer
   handles this automatically but be aware if doing manual diffs.
@@ -275,7 +276,9 @@ non-obvious), no `Co-Authored-By` trailer, identity is set
 
 - [README](../README.md) — top-level project overview
 - [VISION](../VISION.md) — why this corpus exists
-- [ROADMAP](../ROADMAP.md) — phases shipped and planned
+- [GitHub Issues](https://github.com/MattAltermatt/electric-sheep-fold/issues) — open work
+- [GitHub Releases](https://github.com/MattAltermatt/electric-sheep-fold/releases) — dated corpus snapshots + ship notes
+- [HISTORY.md](../HISTORY.md) — frozen pre-migration ship log
 - [CLAUDE.md](../CLAUDE.md) — invariants + collaboration conventions
 - [`.claude/skills/pyr3-corpus-index/SKILL.md`](../.claude/skills/pyr3-corpus-index/SKILL.md)
   — agentic queries against the index
