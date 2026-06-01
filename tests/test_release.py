@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import tarfile
 import zipfile
 from datetime import date, datetime, timezone
@@ -393,9 +394,11 @@ class TestCLISmoke:
 
 
 class TestBuildReleaseChunkArtifact:
-    """release-build emits corpus-chunks-{date}.tar alongside other artifacts."""
+    """release-build emits the GENOME-ONLY chunks tar (#22) alongside other
+    artifacts. The "all" variant is opt-in via `sheep-fold chunk` directly —
+    pyr3 only consumes genome flames today."""
 
-    def test_full_build_emits_chunks_tar(self, tmp_path: Path):
+    def test_full_build_emits_genome_chunks_tar(self, tmp_path: Path):
         corpus = tmp_path / "corpus"
         out = tmp_path / "out"
         _populate_chunked_gen(corpus, 165, [0, 1, 2], [3])
@@ -405,8 +408,11 @@ class TestBuildReleaseChunkArtifact:
         written = build_release(corpus, out, build_date=BUILD_DATE)
         names = {p.name for p in written}
 
-        assert "corpus-chunks-2026-05-23.tar" in names
-        assert (out / "corpus-chunks-2026-05-23.tar").exists()
+        assert "corpus-chunks-genome-2026-05-23.tar" in names
+        assert (out / "corpus-chunks-genome-2026-05-23.tar").exists()
+        # Old "all" filename must NOT be produced.
+        assert "corpus-chunks-2026-05-23.tar" not in names
+        assert not (out / "corpus-chunks-2026-05-23.tar").exists()
 
     def test_chunks_tar_is_valid_tar_with_gens_json(self, tmp_path: Path):
         corpus = tmp_path / "corpus"
@@ -415,10 +421,14 @@ class TestBuildReleaseChunkArtifact:
         (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
 
         build_release(corpus, out, build_date=BUILD_DATE)
-        chunks_tar = out / "corpus-chunks-2026-05-23.tar"
+        chunks_tar = out / "corpus-chunks-genome-2026-05-23.tar"
         with tarfile.open(chunks_tar, "r") as tf:
             names = set(tf.getnames())
         assert "gens.json" in names
+        # gens.json carries kind="genome" so the artifact is self-describing.
+        with tarfile.open(chunks_tar, "r") as tf:
+            gens = json.loads(tf.extractfile("gens.json").read())
+        assert gens["kind"] == "genome"
 
     def test_chunks_tar_not_written_for_single_gen(self, tmp_path: Path):
         """only_gen mode skips the chunk artifact (mirrors skip_mega behaviour)."""
@@ -430,8 +440,8 @@ class TestBuildReleaseChunkArtifact:
         written = build_release(corpus, out, build_date=BUILD_DATE, only_gen=165)
         names = {p.name for p in written}
 
-        assert "corpus-chunks-2026-05-23.tar" not in names
-        assert not (out / "corpus-chunks-2026-05-23.tar").exists()
+        assert "corpus-chunks-genome-2026-05-23.tar" not in names
+        assert not (out / "corpus-chunks-genome-2026-05-23.tar").exists()
 
     def test_chunks_tar_never_written_into_corpus(self, tmp_path: Path):
         """Chunk artifact must land in out_dir, NEVER inside corpus."""
@@ -445,6 +455,27 @@ class TestBuildReleaseChunkArtifact:
         # No .tar files anywhere under corpus
         tar_files = list(corpus.rglob("*.tar"))
         assert tar_files == [], f"chunk artifact leaked into corpus: {tar_files}"
+
+    def test_features_idx_packaged_via_release_build(self, tmp_path: Path):
+        """release-build threads features_idx_path through to the genome
+        chunks tar (#22): the binary lands at the tar root, sibling of
+        gens.json. Pyr3 fetches `chunks/features.flam3idx`."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+        feat = tmp_path / "features.flam3idx"
+        feat.write_bytes(b"pyf3\x01opaque-feature-index-bytes")
+
+        build_release(
+            corpus, out, build_date=BUILD_DATE, features_idx_path=feat,
+        )
+        chunks_tar = out / "corpus-chunks-genome-2026-05-23.tar"
+        with tarfile.open(chunks_tar, "r") as tf:
+            names = set(tf.getnames())
+            payload = tf.extractfile("features.flam3idx").read()
+        assert "features.flam3idx" in names
+        assert payload == b"pyf3\x01opaque-feature-index-bytes"
 
 
 class TestCLIChunkCommand:

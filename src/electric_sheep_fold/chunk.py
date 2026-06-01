@@ -254,6 +254,7 @@ def build_chunks_tar(
     build_date: str,
     *,
     index_path: Path | None = None,
+    features_idx_path: Path | None = None,
 ) -> None:
     """Assemble a corpus-chunks-{date}.tar delivery artifact from a corpus tree.
 
@@ -272,6 +273,15 @@ def build_chunks_tar(
     genomes at their own id; corrupt files are excluded. `gens.json.kind` is set
     to "genome" so the artifact is self-describing. Without `index_path` the
     bake includes every file and marks `kind` "all" (the legacy behavior).
+
+    When `features_idx_path` is given AND the file exists, its bytes are added
+    to the tar root as `features.flam3idx` (sibling of `gens.json`, NOT under
+    any `{gen}/` subdir) — opaque-to-ESF binary that pyr3's v1.2 gallery surface
+    fetches from `${BASE_URL}chunks/features.flam3idx` for discovery features
+    (#22, pair: pyr3#48). The bake is the transport seam only; the file is
+    baked on the user's local GPU by a pyr3 CLI, not by ESF. If
+    `features_idx_path` is None or the file is missing, the tar is built
+    without it (backwards-compatible).
 
     Members are written in sorted name order for a reproducible artifact.
     mtime is set to 0 on all TarInfo entries to avoid wall-clock leakage.
@@ -365,6 +375,12 @@ def build_chunks_tar(
         for lo in sorted(windows):
             name = f"{gen}/{lo:05d}.flam3chunk"
             members.append((name, build_chunk_bytes(windows[lo])))
+
+    # Optional pyr3 feature-index (#22) — opaque binary at the tar root.
+    # Filename is case-sensitive: pyr3's client fetches `features.flam3idx`
+    # exactly; an uppercased "Features.flam3idx" would not be found.
+    if features_idx_path is not None and features_idx_path.is_file():
+        members.append(("features.flam3idx", features_idx_path.read_bytes()))
 
     # --- write tar in sorted-name order with mtime=0 ------------------------
     members.sort(key=lambda t: t[0])

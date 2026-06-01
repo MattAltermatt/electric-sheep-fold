@@ -157,7 +157,13 @@ def _mega_tarxz_filename(build_date: date) -> str:
 
 
 def _chunks_tar_filename(build_date: date) -> str:
-    return f"corpus-chunks-{build_date.isoformat()}.tar"
+    """Filename for the release-build chunks artifact.
+
+    As of #22 (2026-06-01), release-build emits ONLY the genome-only variant
+    — the kind pyr3 actually loads. The "all" variant remains available via
+    ``sheep-fold chunk`` (no flag) for the day pyr3 adds animation rendering.
+    """
+    return f"corpus-chunks-genome-{build_date.isoformat()}.tar"
 
 
 def build_gen_zip(
@@ -303,6 +309,7 @@ def build_release(
     regen_index: bool = True,
     skip_mega: bool = False,
     skip_chunks: bool = False,
+    features_idx_path: Path | None = None,
 ) -> list[Path]:
     """Build the full v0.4 release artifact set into ``out_dir``.
 
@@ -315,8 +322,15 @@ def build_release(
          ``corpus/`` to ``out_dir/``.
       4. Build ``corpus-all-{date}.tar.xz`` mega-bundle (unless
          ``skip_mega=True``).
-      5. Build ``corpus-chunks-{date}.tar`` delivery-chunk artifact (unless
-         ``skip_chunks=True``).
+      5. Build ``corpus-chunks-genome-{date}.tar`` delivery-chunk artifact
+         in **genome-only mode** (unless ``skip_chunks=True``). Pyr3 only
+         loads genome flames; the "all" variant remains available via
+         ``sheep-fold chunk`` (no flag) for the day pyr3 supports animation
+         rendering (#22).
+
+    ``features_idx_path``, when given, attaches pyr3's pre-baked
+    ``features.flam3idx`` to the chunks tar root for pyr3's v1.2 gallery
+    surface (#22, pair: pyr3#48). Skipped silently when None or absent.
 
     ``only_gen`` mode skips steps 1, 3, 4, and 5 — used by ``--gen N`` for
     fast per-gen rebuilds. ``skip_mega`` / ``skip_chunks`` are test-only
@@ -377,7 +391,20 @@ def build_release(
 
     if not skip_chunks:
         chunks_dest = out_dir / _chunks_tar_filename(build_date)
-        build_chunks_tar(corpus_root, chunks_dest, build_date.isoformat())
+        # release-build always emits the GENOME-ONLY chunks tar (#22).
+        # Pyr3 only loads genome flames; shipping the "all" variant in every
+        # release wastes compression time on data nobody consumes today.
+        # The "all" variant remains opt-in via `sheep-fold chunk` (no flag).
+        # Step 1 above (regen_index) guarantees the index is fresh + v0.7+
+        # before we hit this point, so the genome bake reads canonical data.
+        index_path = corpus_root / "_index" / "index.json"
+        build_chunks_tar(
+            corpus_root,
+            chunks_dest,
+            build_date.isoformat(),
+            index_path=index_path,
+            features_idx_path=features_idx_path,
+        )
         log.info("built %s", chunks_dest.name)
         written.append(chunks_dest)
 

@@ -18,7 +18,17 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORPUS="${CORPUS:-$REPO_ROOT/corpus}"
 OUT="${OUT:-$REPO_ROOT/build/release}"
 
-sheep-fold release-build --corpus "$CORPUS" --out "$OUT"
+# Auto-pickup of pyr3's pre-baked feature index (#22). pyr3's local bake CLI
+# writes here; we forward the path to release-build which packages it at the
+# chunks-tar root. Skipped silently when absent (backwards-compatible).
+FEATURES_IDX="$REPO_ROOT/build/features.flam3idx"
+FEATURES_IDX_FLAG=()
+if [[ -f "$FEATURES_IDX" ]]; then
+  FEATURES_IDX_FLAG=(--features-idx "$FEATURES_IDX")
+  echo "==> picking up pyr3 feature index: $FEATURES_IDX"
+fi
+
+sheep-fold release-build --corpus "$CORPUS" --out "$OUT" "${FEATURES_IDX_FLAG[@]}"
 
 echo
 echo "==> Release assets in $OUT:"

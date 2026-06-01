@@ -195,10 +195,13 @@ These must NOT be violated without a deliberate spec update:
   `2026-05-22-v0.3-loose-corpus.md` §3 (v0.3 release artifact),
   `2026-05-23-v0.4-chunked-dated-release-and-index.md` (v0.4 chunked + dated + index v4),
   `2026-05-23-v0.5-index-malformation-flags-and-xaos-rename.md` (v0.5 NaN flags + symmetry_kind always-present + has_chaos→has_xaos).
-- **Delivery-chunk artifact** (`corpus-chunks-{date}.tar`). Built on demand
-  into `build/release/` by `sheep-fold release-build` or standalone
-  `sheep-fold chunk`. This is a distinct artifact from the per-gen `.zip`
-  and `corpus-all.tar.xz`; it feeds the pyr3 renderer at
+- **Delivery-chunk artifact** (`corpus-chunks-genome-{date}.tar`). Built
+  on demand into `build/release/` by `sheep-fold release-build` (which
+  emits the genome-only variant ONLY as of #22, 2026-06-01) or
+  standalone `sheep-fold chunk --genome-only`. Use `sheep-fold chunk`
+  with NO flag for the "all" variant (`corpus-chunks-{date}.tar`) when
+  pyr3 supports animation rendering. Distinct artifact from the per-gen
+  `.zip` and `corpus-all.tar.xz`; feeds the pyr3 renderer at
   `pyr3.app/v1/gen/{gen}/id/{id}` (baked same-origin into the GH Pages
   deploy). Members:
   - `gens.json` — plain JSON browse summary: `schema`, `build_date`,
@@ -221,6 +224,12 @@ These must NOT be violated without a deliberate spec update:
     evolve separately.
   - `chunk.py` is the single source of truth for chunk math (`CHUNK_SIZE`,
     `chunk_lo()`, etc.).
+  - **Optional `features.flam3idx` at tar root** (#22, 2026-06-01) — pyr3's
+    pre-baked feature index (~400-500 KB brotli; v1.2 gallery). ESF
+    packages it when `--features-idx PATH` is provided to `release-build`
+    or `chunk`; absence is fine (backwards-compatible). `build_release.sh`
+    auto-picks `build/features.flam3idx` if present. Pair doc:
+    [`docs/pyr3-feature-index-integration.md`](docs/pyr3-feature-index-integration.md).
   Spec: `2026-05-28-corpus-share-url-and-chunk-delivery-design.md` (internal,
   gitignored under `docs/superpowers/specs/`).
 

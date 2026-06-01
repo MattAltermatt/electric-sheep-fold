@@ -180,6 +180,13 @@ def release_build_cmd(
         "--date",
         help="Build date stamped into artifact filenames (YYYY-MM-DD). Defaults to today UTC.",
     ),
+    features_idx: Path | None = typer.Option(
+        None,
+        "--features-idx",
+        help="Path to pyr3's features.flam3idx binary (baked locally by a "
+        "pyr3 CLI). Packaged at the chunks-tar root for pyr3's v1.2 "
+        "gallery (#22). Backwards-compatible: omit when not refreshing.",
+    ),
 ) -> None:
     """Build the v0.4 GitHub Release artifact set from corpus state.
 
@@ -202,7 +209,10 @@ def release_build_cmd(
         except ValueError as e:
             raise typer.BadParameter(f"--date must be YYYY-MM-DD: {e}") from e
 
-    written = build_release(corpus, out, only_gen=gen, build_date=build_date)
+    written = build_release(
+        corpus, out, only_gen=gen, build_date=build_date,
+        features_idx_path=features_idx,
+    )
     typer.echo(f"\nwrote {len(written)} files to {out}:")
     for p in written:
         typer.echo(f"  {p.name}")
@@ -387,6 +397,15 @@ def chunk(
         "promote orphan keyframes to their own id). Reads {corpus}/_index/index.json; "
         "names the artifact corpus-chunks-genome-{date}.tar (ESF-039).",
     ),
+    features_idx: Path | None = typer.Option(
+        None,
+        "--features-idx",
+        help="Path to pyr3's features.flam3idx binary (baked locally by a "
+        "pyr3 CLI; ~400-500 KB). Packaged at the tar root as "
+        "features.flam3idx for pyr3's v1.2 gallery surface (#22). "
+        "Backwards-compatible: omitted or non-existent path → tar built "
+        "without it.",
+    ),
 ) -> None:
     """Build corpus-chunks-{date}.tar delivery artifact (standalone/debug).
 
@@ -424,10 +443,21 @@ def chunk(
                 f"Run `sheep-fold index` first."
             )
         dest = out / f"corpus-chunks-genome-{build_date.isoformat()}.tar"
-        build_chunks_tar(corpus, dest, build_date.isoformat(), index_path=index_path)
+        build_chunks_tar(
+            corpus,
+            dest,
+            build_date.isoformat(),
+            index_path=index_path,
+            features_idx_path=features_idx,
+        )
     else:
         dest = out / f"corpus-chunks-{build_date.isoformat()}.tar"
-        build_chunks_tar(corpus, dest, build_date.isoformat())
+        build_chunks_tar(
+            corpus,
+            dest,
+            build_date.isoformat(),
+            features_idx_path=features_idx,
+        )
     typer.echo(f"\nwrote {dest}")
 
 

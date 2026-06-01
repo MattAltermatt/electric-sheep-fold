@@ -367,3 +367,74 @@ def test_all_files_mode_marks_kind_all_and_keeps_animations(tmp_path):
         gens = json.loads(t.extractfile("gens.json").read())
     assert sorted(avail) == [5, 6]  # both kept (all-files)
     assert gens["kind"] == "all"
+
+
+# ---------------------------------------------------------------------------
+# features.flam3idx packaging (#22, pair: pyr3#48)
+# ---------------------------------------------------------------------------
+
+
+def test_features_idx_packaged_at_tar_root(tmp_path):
+    """When features_idx_path is given AND the file exists, its bytes are
+    written to the tar root as exactly `features.flam3idx` (sibling of
+    gens.json, NOT under any {gen}/ subdir). Pyr3's client fetches it from
+    `${BASE_URL}chunks/features.flam3idx`."""
+    corpus = tmp_path / "corpus"
+    _write_flam3(corpus, 247, 5, "<flame>five</flame>")
+    feat = tmp_path / "features.flam3idx"
+    feat_bytes = b"pyf3\x01" + b"\x00" * 100  # magic + version + opaque payload
+    feat.write_bytes(feat_bytes)
+
+    out = tmp_path / "out.tar"
+    build_chunks_tar(corpus, out, build_date="2026-05-31", features_idx_path=feat)
+
+    with tarfile.open(out) as t:
+        names = t.getnames()
+        assert "features.flam3idx" in names
+        # Sibling of gens.json — NOT under any gen subdir.
+        assert "247/features.flam3idx" not in names
+        body = t.extractfile("features.flam3idx").read()
+    assert body == feat_bytes
+
+
+def test_features_idx_absent_builds_tar_without_it(tmp_path):
+    """Backwards-compat: tar builds cleanly when features_idx_path is None
+    OR points at a non-existent file."""
+    corpus = tmp_path / "corpus"
+    _write_flam3(corpus, 247, 5, "<flame>five</flame>")
+
+    # None: never set.
+    out_none = tmp_path / "out_none.tar"
+    build_chunks_tar(corpus, out_none, build_date="2026-05-31", features_idx_path=None)
+    with tarfile.open(out_none) as t:
+        assert "features.flam3idx" not in t.getnames()
+
+    # Path provided but file doesn't exist (e.g. pyr3 hasn't baked yet).
+    out_missing = tmp_path / "out_missing.tar"
+    build_chunks_tar(
+        corpus, out_missing, build_date="2026-05-31",
+        features_idx_path=tmp_path / "does_not_exist.flam3idx",
+    )
+    with tarfile.open(out_missing) as t:
+        assert "features.flam3idx" not in t.getnames()
+
+
+def test_features_idx_filename_is_case_sensitive(tmp_path):
+    """The packaged filename is exactly `features.flam3idx`. The source-file
+    NAME on disk can be anything (pyr3 may write to `build/features.flam3idx`
+    or wherever); what matters is what lands in the tar. Verify that the
+    tar member always uses the canonical lowercase name regardless of source
+    casing — pyr3's client fetches `features.flam3idx` exactly."""
+    corpus = tmp_path / "corpus"
+    _write_flam3(corpus, 247, 5, "<flame>five</flame>")
+
+    # Source file has unusual casing on disk; tar member must still be canonical.
+    src = tmp_path / "Features.FLAM3IDX"
+    src.write_bytes(b"opaque")
+    out = tmp_path / "out.tar"
+    build_chunks_tar(corpus, out, build_date="2026-05-31", features_idx_path=src)
+    with tarfile.open(out) as t:
+        names = t.getnames()
+    assert "features.flam3idx" in names
+    assert "Features.FLAM3IDX" not in names
+    assert "Features.flam3idx" not in names
