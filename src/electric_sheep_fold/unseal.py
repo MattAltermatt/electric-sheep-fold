@@ -474,10 +474,16 @@ def unseal_gen(
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir)
 
-        # Counts.
-        loose_count = sum(
-            1 for _ in gen_dir.glob(f"electricsheep.{gen}.*.flam3")
-        )
+        # Counts AND id-sets (v0.7, #10). Counts are kept for back-compat
+        # readers; id-sets unlock the bogus same-count-rewrite detector
+        # in verify_unseal_consistency.
+        loose_ids: list[int] = []
+        for p in gen_dir.glob(f"electricsheep.{gen}.*.flam3"):
+            m = _FLAM3_RE.match(p.name)
+            if m is not None:
+                loose_ids.append(int(m.group(2)))
+        loose_ids.sort()
+        loose_count = len(loose_ids)
         ms = MissingSet(gen_dir / "missing.txt")
         ms.load()
         missing_count = len(ms)
@@ -495,6 +501,8 @@ def unseal_gen(
             "gen": gen,
             "loose_count": loose_count,
             "missing_count": missing_count,
+            "loose_ids": loose_ids,
+            "missing_ids": ms.sorted_ids(),
             "source_sha256": source_sha,
             "snapshot_path": str(snapshot_path),
             "unsealed_at": datetime.now(tz=timezone.utc).isoformat(),
@@ -556,14 +564,28 @@ def verify_unseal_consistency(
 ) -> list[tuple[int, str]]:
     """Compare current on-disk gen state to the verified-log baseline.
 
-    For each gen recorded in ``_unseal-verified.json``, asserts that
-    ``len(glob(*.flam3)) + len(missing) == loose_count + missing_count``.
+    Per-gen checks against each ``_unseal-verified.json`` record:
+
+      * **v0.7 id-set diff** (preferred — catches same-count bogus
+        rewrites, #10): baseline ``loose_ids`` ⊄ current loose ids →
+        unexpected deletion. Baseline ``missing_ids`` ⊄ current
+        ``missing.txt`` → bogus rewrite (sticky 404s must never be
+        removed; CLAUDE.md invariant).
+      * **Legacy count fallback** (pre-v0.7 records without ``_ids``):
+        check that ``loose_count + missing_count`` did not shrink below
+        the recorded total. Growth is fine — live gens append, missing.txt
+        is append-only.
+
     Returns a list of (gen, reason) for divergences; empty list means all
     gens are consistent with their post-unseal baseline.
 
     Used by ``fetch-all`` startup as a daemon-resume guard against silent
     re-fetch of previously-known ids (e.g. if a gen's ``missing.txt`` was
     overwritten between sessions).
+
+    Post-v0.7 upgrade path: pre-existing records are NOT mutated here.
+    Re-running ``sheep-fold unseal`` for a gen regenerates its record with
+    id-sets; until then the legacy count check still applies for that gen.
     """
     if verified_log_path is None:
         verified_log_path = _default_verified_log_path(corpus_root)
@@ -572,22 +594,52 @@ def verify_unseal_consistency(
 
     for r in records:
         gen = int(r["gen"])
-        expected_loose = int(r["loose_count"])
-        expected_missing = int(r["missing_count"])
         gen_dir = corpus_root / str(gen)
         if not gen_dir.is_dir():
             divergences.append((gen, f"gen dir missing: {gen_dir}"))
             continue
+
+        # v0.7 id-set diff (preferred).
+        if "loose_ids" in r and "missing_ids" in r:
+            actual_loose_ids: set[int] = set()
+            for path in gen_dir.rglob(f"electricsheep.{gen}.*.flam3"):
+                m = _FLAM3_RE.match(path.name)
+                if m is not None:
+                    actual_loose_ids.add(int(m.group(2)))
+            baseline_loose = set(r["loose_ids"])
+            deleted_loose = baseline_loose - actual_loose_ids
+            if deleted_loose:
+                sample = sorted(deleted_loose)[:5]
+                divergences.append((
+                    gen,
+                    f"{len(deleted_loose)} baseline loose id(s) absent from "
+                    f"corpus (unexpected deletion); sample: {sample}",
+                ))
+
+            ms = MissingSet(gen_dir / "missing.txt")
+            ms.load()
+            actual_missing_ids = set(ms.sorted_ids())
+            baseline_missing = set(r["missing_ids"])
+            rewritten = baseline_missing - actual_missing_ids
+            if rewritten:
+                sample = sorted(rewritten)[:5]
+                divergences.append((
+                    gen,
+                    f"{len(rewritten)} baseline missing.txt id(s) gone "
+                    f"(missing.txt rewrite — sticky 404s must never be "
+                    f"removed); sample: {sample}",
+                ))
+            continue
+
+        # Legacy count-only fallback (pre-v0.7 record).
+        expected_loose = int(r["loose_count"])
+        expected_missing = int(r["missing_count"])
         actual_loose = sum(
             1 for _ in gen_dir.rglob(f"electricsheep.{gen}.*.flam3")
         )
         ms = MissingSet(gen_dir / "missing.txt")
         ms.load()
         actual_missing = len(ms)
-        # Live gens (247, 248) grow over time, so loose count can be >=
-        # baseline; only DROPS indicate corruption. Missing count is
-        # similarly append-only. The invariant we actually check is
-        # "total accounted-for ids did not shrink".
         actual_total = actual_loose + actual_missing
         expected_total = expected_loose + expected_missing
         if actual_total < expected_total:
@@ -595,7 +647,9 @@ def verify_unseal_consistency(
                 gen,
                 f"id count drift: have {actual_loose} loose + {actual_missing} "
                 f"missing = {actual_total}; expected at least "
-                f"{expected_loose} + {expected_missing} = {expected_total}",
+                f"{expected_loose} + {expected_missing} = {expected_total}; "
+                f"pre-v0.7 baseline — re-run `sheep-fold unseal` for "
+                f"id-set diff coverage",
             ))
 
     return divergences

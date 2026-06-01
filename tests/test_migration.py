@@ -298,3 +298,90 @@ class TestVerifyChunkedConsistency:
         # New fetched file appears in a bucket post-migration
         _make_chunked_flam3(tmp_path, 248, 200, b"newly-fetched")
         assert verify_chunked_consistency(tmp_path) == []
+
+    # v0.7 (#10) — id-set diff additions
+
+    def test_v07_baseline_records_id_sets(self, tmp_path: Path):
+        """migrate persists `loose_ids` + `missing_ids` arrays so verify
+        can catch a same-count bogus rewrite."""
+        import json
+        _make_flat_flam3(tmp_path, 248, 100, b"a")
+        _make_flat_flam3(tmp_path, 248, 15_000, b"b")
+        (tmp_path / "248" / "missing.txt").write_text("9000\n9001\n")
+        migrate_v3_to_v4_chunked(tmp_path)
+
+        baseline = json.loads((tmp_path / "_chunked-verified.json").read_text())
+        gen_rec = baseline["gens"][0]
+        assert gen_rec["loose_ids"] == [100, 15_000]
+        assert gen_rec["missing_ids"] == [9000, 9001]
+        # Legacy count fields still present.
+        assert gen_rec["loose_count"] == 2
+        assert gen_rec["missing_count"] == 2
+
+    def test_v07_id_set_diff_catches_same_count_missing_rewrite(
+        self, tmp_path: Path,
+    ):
+        """The attack the count-only check missed: missing.txt is
+        overwritten with N bogus ids while N real ids disappear. Net count
+        unchanged but baseline missing_ids ⊄ current → divergence."""
+        _make_flat_flam3(tmp_path, 248, 100, b"a")
+        (tmp_path / "248" / "missing.txt").write_text("500\n600\n")
+        migrate_v3_to_v4_chunked(tmp_path)
+
+        # Bogus rewrite: same count, entirely different ids.
+        (tmp_path / "248" / "missing.txt").write_text("999\n888\n")
+
+        divs = verify_chunked_consistency(tmp_path)
+        assert divs
+        # Should flag a missing.txt rewrite for gen 248.
+        assert any(
+            "missing.txt" in reason and gen == 248 for gen, reason in divs
+        )
+
+    def test_v07_id_set_diff_catches_single_loose_deletion(
+        self, tmp_path: Path,
+    ):
+        """Single-id deletion from the loose set — baseline carries the
+        id, current corpus doesn't, divergence fired."""
+        _make_flat_flam3(tmp_path, 248, 100, b"a")
+        _make_flat_flam3(tmp_path, 248, 200, b"b")
+        _make_flat_flam3(tmp_path, 248, 300, b"c")
+        migrate_v3_to_v4_chunked(tmp_path)
+
+        flam3_path(248, 200, tmp_path).unlink()
+        divs = verify_chunked_consistency(tmp_path)
+        assert divs
+        assert any(
+            "absent from corpus" in reason and gen == 248
+            for gen, reason in divs
+        )
+        # The specific missing id should appear in the sample.
+        assert any("200" in reason for _, reason in divs)
+
+    def test_v07_legacy_baseline_without_id_sets_falls_back_to_count(
+        self, tmp_path: Path,
+    ):
+        """Upgrade path: a pre-v0.7 baseline without `loose_ids` /
+        `missing_ids` must still be honored via the legacy count check."""
+        import json
+        _make_flat_flam3(tmp_path, 248, 100, b"a")
+        _make_flat_flam3(tmp_path, 248, 200, b"b")
+        migrate_v3_to_v4_chunked(tmp_path)
+
+        # Downgrade baseline to pre-v0.7 shape.
+        base_path = tmp_path / "_chunked-verified.json"
+        base = json.loads(base_path.read_text())
+        for rec in base["gens"]:
+            rec.pop("loose_ids", None)
+            rec.pop("missing_ids", None)
+        base_path.write_text(json.dumps(base))
+
+        # No corpus change → no divergence under legacy path.
+        assert verify_chunked_consistency(tmp_path) == []
+
+        # Delete one file → legacy count check still catches the drop,
+        # with the migration-recommendation hint in the message.
+        flam3_path(248, 100, tmp_path).unlink()
+        divs = verify_chunked_consistency(tmp_path)
+        assert divs
+        assert any("pre-v0.7" in reason for _, reason in divs)

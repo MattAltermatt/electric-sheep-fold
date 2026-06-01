@@ -353,7 +353,13 @@ class TestVerifyConsistency:
         assert len(divergences) == 1
         gen, reason = divergences[0]
         assert gen == 165
-        assert "drift" in reason.lower()
+        # v0.7 id-set diff message; pre-v0.7 path emitted "drift".
+        assert (
+            "absent" in reason.lower()
+            or "drift" in reason.lower()
+        )
+        # The specific deleted id must be in the sample.
+        assert "1" in reason
 
     def test_consistency_detects_truncated_missing_txt(self, tmp_path: Path):
         corpus = tmp_path / "corpus"
@@ -366,6 +372,74 @@ class TestVerifyConsistency:
         divergences = verify_unseal_consistency(corpus)
         assert len(divergences) == 1
         assert divergences[0][0] == 165
+
+    def test_v07_id_set_diff_catches_same_count_bogus_rewrite(
+        self, tmp_path: Path,
+    ):
+        """v0.7 (#10): the legacy count-only check missed an attack where
+        missing.txt is overwritten with N bogus ids while N real ids are
+        removed — net count unchanged. The id-set diff catches it."""
+        corpus = tmp_path / "corpus"
+        _populate_v0_2_gen(corpus, 165, [0, 1], [50, 60, 70])
+        unseal_gen(165, corpus)
+
+        # Bogus rewrite: same count (3), entirely different ids.
+        (corpus / "165" / "missing.txt").write_text("999\n998\n997\n")
+
+        divergences = verify_unseal_consistency(corpus)
+        assert len(divergences) == 1
+        gen, reason = divergences[0]
+        assert gen == 165
+        assert "missing.txt" in reason
+        # One of the baseline missing ids must show up in the sample.
+        assert any(str(b) in reason for b in (50, 60, 70))
+
+    def test_v07_baseline_records_id_sets(self, tmp_path: Path):
+        """v0.7 (#10): unseal_gen persists `loose_ids` and `missing_ids`
+        arrays alongside the count fields."""
+        import json
+        corpus = tmp_path / "corpus"
+        _populate_v0_2_gen(corpus, 165, [10, 11, 12], [99])
+        unseal_gen(165, corpus)
+
+        log = json.loads((corpus / "_unseal-verified.json").read_text())
+        assert len(log) == 1
+        rec = log[0]
+        assert rec["loose_ids"] == [10, 11, 12]
+        assert rec["missing_ids"] == [99]
+        # Legacy count fields still present for backwards-compat readers.
+        assert rec["loose_count"] == 3
+        assert rec["missing_count"] == 1
+
+    def test_v07_legacy_record_without_id_sets_falls_back_to_count(
+        self, tmp_path: Path,
+    ):
+        """v0.7 (#10) upgrade path: a pre-v0.7 record (no `loose_ids` /
+        `missing_ids`) must still be honored via the legacy count check —
+        no spurious divergence just because the baseline format is older."""
+        import json
+        corpus = tmp_path / "corpus"
+        _populate_v0_2_gen(corpus, 165, [0, 1, 2], [50])
+        unseal_gen(165, corpus)
+
+        # Manually downgrade the baseline to the pre-v0.7 shape.
+        log_path = corpus / "_unseal-verified.json"
+        log = json.loads(log_path.read_text())
+        for rec in log:
+            rec.pop("loose_ids", None)
+            rec.pop("missing_ids", None)
+        log_path.write_text(json.dumps(log))
+
+        # Corpus unchanged → no divergence under legacy count check.
+        divergences = verify_unseal_consistency(corpus)
+        assert divergences == []
+
+        # But the legacy check still catches a count shrink:
+        (corpus / "165" / flam3_filename(165, 1)).unlink()
+        (corpus / "165" / "missing.txt").write_text("")  # also lose the missing
+        divergences = verify_unseal_consistency(corpus)
+        assert len(divergences) == 1
+        assert "pre-v0.7" in divergences[0][1]
 
 
 # ----- CLI smoke -------------------------------------------------------------

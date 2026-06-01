@@ -20,7 +20,7 @@ import logging
 import os
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from electric_sheep_fold.layout import FLAM3_RE as _FLAM3_RE
@@ -109,6 +109,11 @@ class GenMigrateResult:
     loose_count: int    # post-migration total .flam3 count
     missing_count: int  # post-migration missing.txt entry count
     bucket_count: int   # number of distinct bucket subdirs
+    # v0.7 (#10): sorted id-sets stored alongside counts so
+    # verify_chunked_consistency can catch a same-count bogus rewrite (e.g.
+    # missing.txt overwritten with N bogus ids while N real ids deleted).
+    loose_ids: list[int] = field(default_factory=list)
+    missing_ids: list[int] = field(default_factory=list)
 
 
 _GEN_DIR_RE = re.compile(r"^\d+$")
@@ -177,6 +182,16 @@ def migrate_v3_to_v4_chunked(corpus_root: Path) -> list[GenMigrateResult]:
         ms = MissingSet(gen_dir / "missing.txt")
         ms.load()
 
+        # v0.7 (#10): id-sets alongside counts. Extracted from the same
+        # `all_flam3` + `ms` we already have in hand — zero extra I/O.
+        loose_ids: list[int] = []
+        for p in all_flam3:
+            m = _FLAM3_RE.match(p.name)
+            if m is not None:
+                loose_ids.append(int(m.group(2)))
+        loose_ids.sort()
+        missing_ids = ms.sorted_ids()
+
         results.append(GenMigrateResult(
             gen=gen,
             moved=moved,
@@ -184,6 +199,8 @@ def migrate_v3_to_v4_chunked(corpus_root: Path) -> list[GenMigrateResult]:
             loose_count=len(all_flam3),
             missing_count=len(ms),
             bucket_count=len(bucket_dirs),
+            loose_ids=loose_ids,
+            missing_ids=missing_ids,
         ))
         log.info(
             "gen %d: moved %d, already_chunked %d, loose_total %d, "
@@ -199,6 +216,13 @@ def migrate_v3_to_v4_chunked(corpus_root: Path) -> list[GenMigrateResult]:
 def _write_chunked_verified(
     corpus_root: Path, results: list[GenMigrateResult]
 ) -> None:
+    """Persist per-gen `(loose_count, missing_count, bucket_count, loose_ids,
+    missing_ids)` baseline. v0.7 (#10) added the two `_ids` arrays so
+    verify_chunked_consistency can detect same-count drift (e.g. missing.txt
+    overwritten with N bogus ids while N real ids deleted). Older baselines
+    without `_ids` arrays are silently honored by the loader; verify
+    auto-populates them on first run.
+    """
     payload = {
         "schema": "v0.4",
         "gens": [
@@ -207,6 +231,8 @@ def _write_chunked_verified(
                 "loose_count": r.loose_count,
                 "missing_count": r.missing_count,
                 "bucket_count": r.bucket_count,
+                "loose_ids": r.loose_ids,
+                "missing_ids": r.missing_ids,
             }
             for r in results
         ],
@@ -234,13 +260,25 @@ def verify_chunked_consistency(
       * **Any** gen dir containing flat ``corpus/{gen}/*.flam3`` files
         at the top level → migration incomplete (the main safety check;
         always active, regardless of baseline file presence).
-      * If ``_chunked-verified.json`` exists: total ``.flam3`` count
-        dropped below the baseline → unexpected deletion. Growth above
-        baseline is fine — live gens append.
+      * If ``_chunked-verified.json`` exists with v0.7 id-set baselines:
+        baseline ``loose_ids`` ⊄ current loose ids → unexpected deletion.
+        Baseline ``missing_ids`` ⊄ current missing.txt → bogus
+        ``missing.txt`` rewrite (catches the same-count-but-different-ids
+        attack that the legacy count-only check missed, #10).
+      * Pre-v0.7 baselines (no ``loose_ids`` / ``missing_ids``): fall
+        back to the legacy count-only check — total ``.flam3`` count
+        dropped below baseline → unexpected deletion.
+
+    Growth above baseline is fine — live gens 247/248 append loose ids,
+    and missing.txt is append-only as new gaps are discovered.
 
     Absence of ``_chunked-verified.json`` is NOT a divergence — fresh
     corpora and test fixtures legitimately start without one. Migration
-    writes the baseline; subsequent runs benefit from the shrink check.
+    writes the baseline; subsequent runs benefit from the diff check.
+
+    Post-v0.7 upgrade path: pre-existing baselines are *not* mutated by
+    this function. Run ``sheep-fold migrate-chunked`` to regenerate the
+    baseline with id-sets; until then the legacy count-only check applies.
     """
     divergences: list[tuple[int, str]] = []
     if not corpus_root.is_dir():
@@ -268,6 +306,13 @@ def verify_chunked_consistency(
             if not gen_dir.is_dir():
                 divergences.append((gen, f"gen dir missing: {gen_dir}"))
                 continue
+
+            # v0.7 id-set diff path (preferred — catches bogus same-count rewrites).
+            if "loose_ids" in r and "missing_ids" in r:
+                _diff_chunked_gen(gen, gen_dir, r, divergences)
+                continue
+
+            # Legacy count-only fallback (pre-v0.7 baseline without _ids).
             actual_loose = sum(
                 1 for _ in gen_dir.rglob(f"electricsheep.{gen}.*.flam3")
             )
@@ -276,6 +321,51 @@ def verify_chunked_consistency(
                 divergences.append((
                     gen,
                     f"loose count {actual_loose} < baseline {expected_loose} "
-                    f"(unexpected deletion)",
+                    f"(unexpected deletion); pre-v0.7 baseline — run "
+                    f"`sheep-fold migrate-chunked` for id-set diff coverage",
                 ))
     return divergences
+
+
+def _diff_chunked_gen(
+    gen: int,
+    gen_dir: Path,
+    baseline: dict,
+    divergences: list[tuple[int, str]],
+) -> None:
+    """Id-set diff for one gen against its v0.7 baseline (#10).
+
+    Append divergences for: (a) baseline loose ids missing from current
+    corpus (unexpected deletion), (b) baseline missing ids absent from
+    current missing.txt (bogus rewrite). Growth in either set is fine —
+    live gens grow; missing.txt is append-only.
+    """
+    actual_loose_ids: set[int] = set()
+    for path in gen_dir.rglob(f"electricsheep.{gen}.*.flam3"):
+        m = _FLAM3_RE.match(path.name)
+        if m is not None:
+            actual_loose_ids.add(int(m.group(2)))
+
+    baseline_loose = set(baseline["loose_ids"])
+    deleted_loose = baseline_loose - actual_loose_ids
+    if deleted_loose:
+        sample = sorted(deleted_loose)[:5]
+        divergences.append((
+            gen,
+            f"{len(deleted_loose)} baseline loose id(s) absent from corpus "
+            f"(unexpected deletion); sample: {sample}",
+        ))
+
+    ms = MissingSet(gen_dir / "missing.txt")
+    ms.load()
+    actual_missing_ids = set(ms.sorted_ids())
+    baseline_missing = set(baseline["missing_ids"])
+    rewritten_missing = baseline_missing - actual_missing_ids
+    if rewritten_missing:
+        sample = sorted(rewritten_missing)[:5]
+        divergences.append((
+            gen,
+            f"{len(rewritten_missing)} baseline missing.txt id(s) gone "
+            f"(missing.txt rewrite — sticky 404s must never be removed); "
+            f"sample: {sample}",
+        ))
