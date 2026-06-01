@@ -17,7 +17,10 @@ from electric_sheep_fold.migration import (
     migrate_v3_to_v4_chunked,
     verify_chunked_consistency,
 )
-from electric_sheep_fold.release import build_release
+from electric_sheep_fold.release import (
+    _prune_old_release_artifacts,
+    build_release,
+)
 from electric_sheep_fold.unseal import (
     unseal_all,
     unseal_gen,
@@ -187,6 +190,25 @@ def release_build_cmd(
         "pyr3 CLI). Packaged at the chunks-tar root for pyr3's v1.2 "
         "gallery (#22). Backwards-compatible: omit when not refreshing.",
     ),
+    skip_unchanged: bool = typer.Option(
+        False,
+        "--skip-unchanged",
+        help="Reuse prior-dated artifacts for gens whose MANIFEST.csv + "
+        "missing.txt fingerprint hasn't changed since last release. The "
+        "reused zip keeps its original date stamp in the filename. The "
+        "mega bundle + chunks tar are similarly reused when zero gens "
+        "changed AND the index parser source is unchanged. The fresh "
+        "index always regenerates. State lives in "
+        "corpus/_release-fingerprints.json (#9).",
+    ),
+    prune_old: bool = typer.Option(
+        False,
+        "--prune-old",
+        help="After a successful build, delete dated artifacts in --out "
+        "whose date stamps don't appear in the new release. Refuses to "
+        "delete files referenced by the just-written fingerprint state. "
+        "Housekeeping for the ~1 GB stale-build leak (#9).",
+    ),
 ) -> None:
     """Build the v0.4 GitHub Release artifact set from corpus state.
 
@@ -194,6 +216,10 @@ def release_build_cmd(
     per gen + ``corpus-all-{date}.tar.xz`` mega-bundle + INDEX.md +
     index.json + ATTRIBUTION.md to --out. Re-runnable; deterministic
     output (modulo zip member timestamps).
+
+    ``--skip-unchanged`` honors the per-gen content fingerprint and reuses
+    prior-dated zips for unchanged gens (#9). ``--prune-old`` cleans
+    superseded dated artifacts from --out after a successful build.
     """
     from datetime import date as _date
     from datetime import datetime as _dt
@@ -212,7 +238,12 @@ def release_build_cmd(
     written = build_release(
         corpus, out, only_gen=gen, build_date=build_date,
         features_idx_path=features_idx,
+        skip_unchanged=skip_unchanged,
     )
+    if prune_old:
+        pruned = _prune_old_release_artifacts(corpus, out, kept=written)
+        for p in pruned:
+            typer.echo(f"pruned {p.name}")
     typer.echo(f"\nwrote {len(written)} files to {out}:")
     for p in written:
         typer.echo(f"  {p.name}")

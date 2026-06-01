@@ -28,7 +28,9 @@ if [[ -f "$FEATURES_IDX" ]]; then
   echo "==> picking up pyr3 feature index: $FEATURES_IDX"
 fi
 
-sheep-fold release-build --corpus "$CORPUS" --out "$OUT" "${FEATURES_IDX_FLAG[@]}"
+sheep-fold release-build --corpus "$CORPUS" --out "$OUT" \
+  --skip-unchanged --prune-old \
+  "${FEATURES_IDX_FLAG[@]}"
 
 echo
 echo "==> Release assets in $OUT:"

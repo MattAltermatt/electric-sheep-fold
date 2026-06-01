@@ -23,7 +23,9 @@ member timestamps).
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import logging
 import lzma
 import os
@@ -217,6 +219,37 @@ def build_gen_zip(
     return dest
 
 
+def _build_gen_zip_from_bytes(
+    gen: int,
+    out_dir: Path,
+    build_date: date,
+    *,
+    manifest_bytes: bytes,
+    missing_bytes: bytes,
+    records: dict[int, bytes],
+) -> Path:
+    """Same shape as ``build_gen_zip`` but accepts already-computed manifest +
+    missing bytes (and the records dict). Used by ``build_release`` to avoid
+    re-walking the gen tree twice when fingerprinting before deciding to build.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / _gen_zip_filename(gen, build_date)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    with zipfile.ZipFile(
+        tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        zf.writestr("MANIFEST.csv", manifest_bytes)
+        zf.writestr("missing.txt", missing_bytes)
+        for sheep_id in sorted(records):
+            arcname = f"{bucket_for(sheep_id)}/{flam3_filename(gen, sheep_id)}"
+            zf.writestr(arcname, records[sheep_id])
+    os.replace(tmp, dest)
+    log.info(
+        "built %s (%d sheep)", dest.name, len(records),
+    )
+    return dest
+
+
 def _discover_gens(corpus_root: Path) -> list[int]:
     """Find numeric gen subdirs in corpus_root (skip ``_index`` etc.)."""
     return sorted(
@@ -300,6 +333,105 @@ def _tar_addbytes(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tf.addfile(info, io.BytesIO(data))
 
 
+# ----- Release fingerprints (#9 --skip-unchanged) ----------------------------
+
+RELEASE_FINGERPRINTS_FILENAME = "_release-fingerprints.json"
+RELEASE_FINGERPRINTS_SCHEMA = 1
+
+
+def _compute_gen_fingerprint(
+    records: dict[int, bytes], missing_bytes: bytes,
+) -> dict[str, str]:
+    """Per-gen content fingerprint: sha256 over (sheep_id, sha256(flam3))
+    tuples + sha256 of missing.txt content. MUST be derived from the raw
+    corpus content, not MANIFEST.csv — MANIFEST embeds a ``fetched_at``
+    timestamp per row that changes every build, so its sha256 would never
+    match across builds even for byte-identical corpus state.
+    """
+    content_h = hashlib.sha256()
+    for sheep_id in sorted(records):
+        content_h.update(f"{sheep_id} ".encode())
+        content_h.update(hashlib.sha256(records[sheep_id]).hexdigest().encode())
+        content_h.update(b"\n")
+    return {
+        "content_sha256": content_h.hexdigest(),
+        "missing_sha256": hashlib.sha256(missing_bytes).hexdigest(),
+    }
+
+
+def _compute_index_code_hash() -> str:
+    """sha256 of `index.py` source. If parser/schema code changes, every
+    index-derived artifact invalidates regardless of corpus bytes — mega
+    bundle contains the regenerated index, so it must rebuild on code drift.
+    """
+    src = Path(__file__).parent / "index.py"
+    return hashlib.sha256(src.read_bytes()).hexdigest()
+
+
+def _load_release_fingerprints(corpus_root: Path) -> dict | None:
+    p = corpus_root / RELEASE_FINGERPRINTS_FILENAME
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_release_fingerprints(corpus_root: Path, payload: dict) -> None:
+    dest = corpus_root / RELEASE_FINGERPRINTS_FILENAME
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, dest)
+
+
+_DATED_ARTIFACT_RE = re.compile(
+    r"^(gen-\d+|corpus-all|corpus-chunks(?:-genome)?)-(\d{4}-\d{2}-\d{2})"
+    r"\.(zip|tar\.xz|tar)$"
+)
+
+
+def _prune_old_release_artifacts(
+    corpus_root: Path, out_dir: Path, *, kept: list[Path],
+) -> list[Path]:
+    """Delete dated artifacts in ``out_dir`` not referenced by the freshly
+    written ``_release-fingerprints.json`` or this build's `kept` list (#9).
+
+    Targets ``gen-*-DATE.zip`` / ``corpus-all-DATE.tar.xz`` /
+    ``corpus-chunks(-genome)?-DATE.tar`` filenames only — leaves
+    INDEX.md / index.json / ATTRIBUTION.md / unrecognized files alone.
+
+    Refuses to delete anything listed in ``kept`` or referenced by the
+    current fingerprint state, so the just-built release survives.
+
+    Returns the list of paths deleted.
+    """
+    kept_names = {p.name for p in kept}
+    fp = _load_release_fingerprints(corpus_root)
+    if fp is not None:
+        kept_names.update(
+            gv.get("gen_zip_filename")
+            for gv in fp.get("gens", {}).values()
+            if gv.get("gen_zip_filename")
+        )
+        for k in ("mega_tarxz_filename", "chunks_tar_filename"):
+            v = fp.get(k)
+            if v:
+                kept_names.add(v)
+
+    pruned: list[Path] = []
+    for p in sorted(out_dir.iterdir()):
+        if not p.is_file():
+            continue
+        if not _DATED_ARTIFACT_RE.match(p.name):
+            continue
+        if p.name in kept_names:
+            continue
+        p.unlink()
+        pruned.append(p)
+    return pruned
+
+
 def build_release(
     corpus_root: Path,
     out_dir: Path,
@@ -310,6 +442,7 @@ def build_release(
     skip_mega: bool = False,
     skip_chunks: bool = False,
     features_idx_path: Path | None = None,
+    skip_unchanged: bool = False,
 ) -> list[Path]:
     """Build the full v0.4 release artifact set into ``out_dir``.
 
@@ -335,6 +468,17 @@ def build_release(
     ``only_gen`` mode skips steps 1, 3, 4, and 5 — used by ``--gen N`` for
     fast per-gen rebuilds. ``skip_mega`` / ``skip_chunks`` are test-only
     escape hatches to avoid compression cost on small fixtures.
+
+    ``skip_unchanged=True`` (#9): diff each gen's MANIFEST.csv + missing.txt
+    against ``corpus/_release-fingerprints.json``. For unchanged gens, copy
+    the prior-dated zip from ``out_dir`` into the new release as-is —
+    preserving its original date stamp in the filename ("a 2026-06-15 release
+    honestly containing gen-244-2026-05-23.zip"). Skip ``corpus-all`` and
+    ``corpus-chunks`` when ZERO gens changed AND the index parser source
+    (``index.py``) is unchanged. The fresh ``index.json`` / ``INDEX.md`` are
+    always regenerated (cheap, ~90s). Falls back to a full rebuild for any
+    gen whose prior-dated zip is absent from ``out_dir`` (e.g. operator
+    pruned it).
 
     Returns the list of paths written (in order).
     """
@@ -362,13 +506,86 @@ def build_release(
         log.info("regenerating corpus index → %s", index_dir)
         build_index(corpus_root, index_dir, build_date=build_date)
 
+    # --- skip-unchanged plumbing (#9) ---------------------------------------
+    prior_fp = _load_release_fingerprints(corpus_root) if skip_unchanged else None
+    current_code_hash = _compute_index_code_hash()
+    code_changed = (
+        prior_fp is None
+        or prior_fp.get("index_code_hash") != current_code_hash
+    )
+    prior_gen_fps: dict[str, dict] = (
+        prior_fp.get("gens", {}) if prior_fp is not None else {}
+    )
+    prior_last_date: str = (
+        prior_fp.get("last_release_date", "?") if prior_fp is not None else "?"
+    )
+    prior_mega_name: str | None = (
+        prior_fp.get("mega_tarxz_filename") if prior_fp is not None else None
+    )
+    prior_chunks_name: str | None = (
+        prior_fp.get("chunks_tar_filename") if prior_fp is not None else None
+    )
+    new_gen_fps: dict[str, dict] = {}
+    any_gen_changed = False
+
     for gen in _discover_gens(corpus_root):
-        written.append(
-            build_gen_zip(
-                gen, corpus_root, out_dir,
-                build_date=build_date, fetched_at=fetched_at,
-            )
+        records, missing = _gather_gen_data(gen, corpus_root)
+        source_url_for = _default_source_url_for(gen)
+        missing_bytes = _build_missing_bytes(missing)
+        fp = _compute_gen_fingerprint(records, missing_bytes)
+        prior = prior_gen_fps.get(str(gen))
+
+        reuse = (
+            skip_unchanged
+            and prior is not None
+            and prior.get("content_sha256") == fp["content_sha256"]
+            and prior.get("missing_sha256") == fp["missing_sha256"]
         )
+        prior_filename: str | None = (
+            prior.get("gen_zip_filename") if reuse and prior is not None else None
+        )
+        prior_zip_path: Path | None = (
+            out_dir / prior_filename if prior_filename else None
+        )
+        # Fall back to rebuild if the prior-dated zip is missing from out_dir
+        # (e.g. operator pruned it). Reuse contract: file must exist to copy.
+        if reuse and (prior_zip_path is None or not prior_zip_path.is_file()):
+            reuse = False
+
+        if reuse and prior_zip_path is not None:
+            # `reuse=True` requires `prior is not None` (set above); restate
+            # for mypy's narrowing.
+            assert prior is not None
+            # The "honestly containing" rule: keep the original date stamp.
+            log.info(
+                "gen %d: unchanged since %s — reusing %s",
+                gen, prior.get("build_date_for_gen", "?"), prior_filename,
+            )
+            written.append(prior_zip_path)
+            new_gen_fps[str(gen)] = {
+                **fp,
+                "gen_zip_filename": prior_filename,
+                "build_date_for_gen": prior.get(
+                    "build_date_for_gen", build_date.isoformat(),
+                ),
+            }
+        else:
+            manifest_bytes = _build_manifest_bytes(
+                gen, records,
+                source_url_for=source_url_for, fetched_at=fetched_at,
+            )
+            zip_path = _build_gen_zip_from_bytes(
+                gen, out_dir, build_date,
+                manifest_bytes=manifest_bytes, missing_bytes=missing_bytes,
+                records=records,
+            )
+            written.append(zip_path)
+            any_gen_changed = True
+            new_gen_fps[str(gen)] = {
+                **fp,
+                "gen_zip_filename": zip_path.name,
+                "build_date_for_gen": build_date.isoformat(),
+            }
 
     # Copy index + attribution from corpus into release dir.
     for fname in ("INDEX.md", "index.json"):
@@ -384,28 +601,84 @@ def build_release(
         shutil.copy2(attr_src, attr_dest)
         written.append(attr_dest)
 
+    # Mega + chunks: rebuild when ANY gen changed OR the index parser code
+    # changed (mega contains the index; chunks tar's filenames are
+    # date-stamped so consumers expect fresh artifacts on a new release).
+    rebuild_aggregate = (
+        not skip_unchanged or any_gen_changed or code_changed
+    )
+
     if not skip_mega:
-        written.append(_build_mega_tarxz(
-            corpus_root, out_dir, build_date, fetched_at=fetched_at,
-        ))
+        if rebuild_aggregate:
+            written.append(_build_mega_tarxz(
+                corpus_root, out_dir, build_date, fetched_at=fetched_at,
+            ))
+        else:
+            if prior_mega_name and (out_dir / prior_mega_name).is_file():
+                log.info(
+                    "mega bundle unchanged since %s — reusing %s",
+                    prior_last_date, prior_mega_name,
+                )
+                written.append(out_dir / prior_mega_name)
+            else:
+                written.append(_build_mega_tarxz(
+                    corpus_root, out_dir, build_date, fetched_at=fetched_at,
+                ))
 
     if not skip_chunks:
-        chunks_dest = out_dir / _chunks_tar_filename(build_date)
-        # release-build always emits the GENOME-ONLY chunks tar (#22).
-        # Pyr3 only loads genome flames; shipping the "all" variant in every
-        # release wastes compression time on data nobody consumes today.
-        # The "all" variant remains opt-in via `sheep-fold chunk` (no flag).
-        # Step 1 above (regen_index) guarantees the index is fresh + v0.7+
-        # before we hit this point, so the genome bake reads canonical data.
-        index_path = corpus_root / "_index" / "index.json"
-        build_chunks_tar(
-            corpus_root,
-            chunks_dest,
-            build_date.isoformat(),
-            index_path=index_path,
-            features_idx_path=features_idx_path,
-        )
-        log.info("built %s", chunks_dest.name)
-        written.append(chunks_dest)
+        if rebuild_aggregate:
+            chunks_dest = out_dir / _chunks_tar_filename(build_date)
+            # release-build always emits the GENOME-ONLY chunks tar (#22).
+            # Step 1 above (regen_index) guarantees the index is fresh + v0.7+
+            # before we hit this point, so the genome bake reads canonical data.
+            index_path = corpus_root / "_index" / "index.json"
+            build_chunks_tar(
+                corpus_root,
+                chunks_dest,
+                build_date.isoformat(),
+                index_path=index_path,
+                features_idx_path=features_idx_path,
+            )
+            log.info("built %s", chunks_dest.name)
+            written.append(chunks_dest)
+        else:
+            if prior_chunks_name and (out_dir / prior_chunks_name).is_file():
+                log.info(
+                    "chunks tar unchanged since %s — reusing %s",
+                    prior_last_date, prior_chunks_name,
+                )
+                written.append(out_dir / prior_chunks_name)
+            else:
+                chunks_dest = out_dir / _chunks_tar_filename(build_date)
+                index_path = corpus_root / "_index" / "index.json"
+                build_chunks_tar(
+                    corpus_root,
+                    chunks_dest,
+                    build_date.isoformat(),
+                    index_path=index_path,
+                    features_idx_path=features_idx_path,
+                )
+                log.info("built %s", chunks_dest.name)
+                written.append(chunks_dest)
+
+    # Persist fingerprints for the next --skip-unchanged release.
+    # Use the LATEST mega + chunks filenames seen in `written` (rebuild or
+    # reused-prior, whichever applies).
+    mega_name = next(
+        (p.name for p in written if p.name.startswith("corpus-all-")),
+        None,
+    )
+    chunks_name = next(
+        (p.name for p in written if p.name.startswith("corpus-chunks-")),
+        None,
+    )
+    _write_release_fingerprints(corpus_root, {
+        "schema": RELEASE_FINGERPRINTS_SCHEMA,
+        "last_release_date": build_date.isoformat(),
+        "index_code_hash": current_code_hash,
+        "mega_tarxz_filename": mega_name,
+        "chunks_tar_filename": chunks_name,
+        "gens": new_gen_fps,
+    })
 
     return written

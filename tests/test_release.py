@@ -478,6 +478,197 @@ class TestBuildReleaseChunkArtifact:
         assert payload == b"pyf3\x01opaque-feature-index-bytes"
 
 
+class TestSkipUnchanged:
+    """release-build --skip-unchanged (#9): fingerprint-gated reuse of
+    prior-dated artifacts for unchanged gens, with mega + chunks tar
+    reused when zero gens changed and the parser source is stable."""
+
+    def _build(self, corpus: Path, out: Path, build_date: date, **kw):
+        return build_release(corpus, out, build_date=build_date, **kw)
+
+    def test_first_build_writes_fingerprints(self, tmp_path: Path):
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        self._build(corpus, out, BUILD_DATE, skip_unchanged=True)
+
+        fp_path = corpus / "_release-fingerprints.json"
+        assert fp_path.exists()
+        fp = json.loads(fp_path.read_text())
+        assert fp["schema"] == 1
+        assert fp["last_release_date"] == "2026-05-23"
+        assert isinstance(fp["index_code_hash"], str)
+        assert len(fp["index_code_hash"]) == 64
+        assert "248" in fp["gens"]
+        assert fp["gens"]["248"]["gen_zip_filename"] == "gen-248-2026-05-23.zip"
+
+    def test_unchanged_gen_reuses_prior_dated_zip(self, tmp_path: Path):
+        """Second build on the same corpus reuses the prior-dated zip
+        (filename preserves the original date — 'honestly containing')."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        # First build at BUILD_DATE.
+        self._build(corpus, out, BUILD_DATE, skip_unchanged=True)
+        prior_zip = out / "gen-248-2026-05-23.zip"
+        prior_mtime = prior_zip.stat().st_mtime
+
+        # Second build at a LATER date; corpus unchanged.
+        later = date(2026, 6, 15)
+        written = self._build(corpus, out, later, skip_unchanged=True)
+
+        # The just-built release should still LIST the original-dated zip.
+        names = {p.name for p in written}
+        assert "gen-248-2026-05-23.zip" in names
+        assert "gen-248-2026-06-15.zip" not in names
+        # And the file mtime is unchanged (we copied? actually we appended
+        # the same path to `written` without re-touching). Verify identity.
+        assert prior_zip.stat().st_mtime == prior_mtime
+
+    def test_changed_gen_rebuilds(self, tmp_path: Path):
+        """If a gen's MANIFEST.csv fingerprint differs (new id added),
+        rebuild that gen's zip at the new date."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        self._build(corpus, out, BUILD_DATE, skip_unchanged=True)
+        # Add a new flam3 to gen 248.
+        from electric_sheep_fold.layout import flam3_path
+        new_path = flam3_path(248, 30, corpus)
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        new_path.write_bytes(_flam3_for(30))
+
+        later = date(2026, 6, 15)
+        written = self._build(corpus, out, later, skip_unchanged=True)
+        names = {p.name for p in written}
+        # Old-dated zip no longer in the new release; new-dated zip is.
+        assert "gen-248-2026-06-15.zip" in names
+        assert "gen-248-2026-05-23.zip" not in names
+
+    def test_zero_gens_changed_reuses_mega_and_chunks(self, tmp_path: Path):
+        """When no gen changed AND parser code hash matches, the mega
+        bundle and chunks tar are reused at their original dates too."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        self._build(corpus, out, BUILD_DATE, skip_unchanged=True)
+        prior_mega = out / "corpus-all-2026-05-23.tar.xz"
+        prior_chunks = out / "corpus-chunks-genome-2026-05-23.tar"
+        assert prior_mega.exists()
+        assert prior_chunks.exists()
+        prior_mega_mtime = prior_mega.stat().st_mtime
+        prior_chunks_mtime = prior_chunks.stat().st_mtime
+
+        later = date(2026, 6, 15)
+        written = self._build(corpus, out, later, skip_unchanged=True)
+        names = {p.name for p in written}
+
+        # Prior-dated mega + chunks are referenced; new-dated ones not.
+        assert "corpus-all-2026-05-23.tar.xz" in names
+        assert "corpus-chunks-genome-2026-05-23.tar" in names
+        assert "corpus-all-2026-06-15.tar.xz" not in names
+        assert "corpus-chunks-genome-2026-06-15.tar" not in names
+        # File identity preserved (no re-stamp).
+        assert prior_mega.stat().st_mtime == prior_mega_mtime
+        assert prior_chunks.stat().st_mtime == prior_chunks_mtime
+
+    def test_missing_prior_zip_falls_back_to_rebuild(self, tmp_path: Path):
+        """If the fingerprint says 'gen 248 unchanged, reuse 2026-05-23.zip'
+        but the operator pruned that file, build a fresh zip at the new date
+        rather than producing a release with a missing asset."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        self._build(corpus, out, BUILD_DATE, skip_unchanged=True)
+        # Operator pruned the prior zip by hand.
+        (out / "gen-248-2026-05-23.zip").unlink()
+
+        later = date(2026, 6, 15)
+        written = self._build(corpus, out, later, skip_unchanged=True)
+        names = {p.name for p in written}
+        # Fresh-dated zip built because the prior was missing.
+        assert "gen-248-2026-06-15.zip" in names
+
+    def test_disabled_flag_always_rebuilds(self, tmp_path: Path):
+        """Without --skip-unchanged (default), every gen rebuilds at the
+        new date even if the corpus hasn't changed (legacy behavior)."""
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10, 20], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        self._build(corpus, out, BUILD_DATE)  # skip_unchanged defaults to False
+        later = date(2026, 6, 15)
+        written = self._build(corpus, out, later)
+        names = {p.name for p in written}
+        # Both dates present — second build re-stamped everything.
+        assert "gen-248-2026-06-15.zip" in names
+
+
+class TestPruneOld:
+    """`_prune_old_release_artifacts` (#9): housekeeping for stale dated
+    artifacts that pile up in build/release/ across releases."""
+
+    def test_prune_removes_unreferenced_dated_files(self, tmp_path: Path):
+        from electric_sheep_fold.release import _prune_old_release_artifacts
+
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        # Build twice at two different dates with skip-unchanged so the
+        # fingerprint references the FIRST date.
+        first_written = build_release(
+            corpus, out, build_date=BUILD_DATE, skip_unchanged=True,
+        )
+        # Touch a stale leftover from an even-older release.
+        stale = out / "gen-248-2026-04-01.zip"
+        stale.write_bytes(b"old release leftover")
+        # Also drop a non-dated file that prune must IGNORE.
+        (out / "INDEX.md").write_text("# index\n")
+        (out / "README.txt").write_text("not dated\n")
+
+        pruned = _prune_old_release_artifacts(corpus, out, kept=first_written)
+        pruned_names = {p.name for p in pruned}
+        assert "gen-248-2026-04-01.zip" in pruned_names
+        # Just-built artifacts are kept.
+        assert out / "gen-248-2026-05-23.zip" in first_written
+        assert (out / "gen-248-2026-05-23.zip").exists()
+        # Non-dated files untouched.
+        assert (out / "INDEX.md").exists()
+        assert (out / "README.txt").exists()
+
+    def test_prune_keeps_files_referenced_by_fingerprint(self, tmp_path: Path):
+        """Even if a dated artifact isn't in this build's `kept` list, it
+        survives pruning if the current fingerprint state references it
+        (e.g. a reused prior-dated zip)."""
+        from electric_sheep_fold.release import _prune_old_release_artifacts
+
+        corpus = tmp_path / "corpus"
+        out = tmp_path / "out"
+        _populate_chunked_gen(corpus, 248, [10], [])
+        (corpus / "ATTRIBUTION.md").write_text("# Attribution\n")
+
+        build_release(corpus, out, build_date=BUILD_DATE, skip_unchanged=True)
+        # Simulate a second build that REUSES the 2026-05-23 zip;
+        # `kept` is empty but the fingerprint references it.
+        pruned = _prune_old_release_artifacts(corpus, out, kept=[])
+        pruned_names = {p.name for p in pruned}
+        assert "gen-248-2026-05-23.zip" not in pruned_names
+        assert (out / "gen-248-2026-05-23.zip").exists()
+
+
 class TestCLIChunkCommand:
     """sheep-fold chunk subcommand — standalone chunk artifact build."""
 
