@@ -3,15 +3,22 @@
 Walks every loose `.flam3` file in `corpus/{gen}/{bucket}/` (the v0.4
 chunked layout) or surviving v0.2 sealed zips during one-shot migration
 windows, parses each, and emits:
-  - `index.json` — v0.6 envelope ``{_schema_version: 6, _build_date,
+  - `index.json` — v0.7 envelope ``{_schema_version: 7, _build_date,
     genomes: [...]}``. Per-genome record carries structural features
     plus 5 pyr3 AutoRoute GPU-safety fields (has_hyper_trig, has_edisc,
     max_abs_affine_coef, xform_count_post_symmetry, has_density_estimator)
     plus v0.5 malformation flags (has_nan_camera, has_nan_in_xforms),
     always-present symmetry_kind (int | null), and has_xaos (renamed
-    from has_chaos to match community naming). v0.6 adds provenance
+    from has_chaos to match community naming). v0.6 added provenance
     (version) and the tone-map family (gamma, vibrancy,
-    estimator_minimum, estimator_curve).
+    estimator_minimum, estimator_curve). v0.7 adds `thumb_hash`
+    (canonical sha1 of the file's first <flame> — equal across files
+    that render the same thumbnail) and `is_thumb_representative`
+    (true on exactly one record per distinct thumb_hash AMONG
+    kind=="genome" records — pyr3's genome-only chunked bake doesn't
+    load animations, so picking an animation as the rep would silently
+    hide a standalone genome's thumbnail; tie-break by lowest sheep_id,
+    then lowest gen).
   - `INDEX.md` — aggregations + recipe table for agentic scanning.
 
 Per-flame `kind`: `genome` (single-flame, fully indexed) · `animation`
@@ -24,6 +31,7 @@ Re-runnable; overwrites outputs. Stdlib only.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -37,7 +45,24 @@ from defusedxml.common import DefusedXmlException
 
 from electric_sheep_fold.layout import FLAM3_RE as _FLAM3_RE
 
-INDEX_SCHEMA_VERSION = 6
+INDEX_SCHEMA_VERSION = 7
+
+# v0.7 thumb_hash canonicalization: attrs on <flame> that don't define the
+# visual genome and are stripped before hashing. Two animation segments
+# whose only `time=0` differences are these attrs collapse to one
+# thumb_hash and pyr3 shows them under a single thumbnail.
+#
+# - name/nick/url/parents: provenance, not visual.
+# - time: keyframe position in animation — same genome at t=0 vs t=128
+#   is the same genome.
+# - oversample/filter/quality/batches/size/temporal_samples: render quality,
+#   not visual identity.
+_FLAME_COSMETIC_ATTRS: frozenset[str] = frozenset({
+    "name", "nick", "url", "parents", "time",
+    "oversample", "filter", "quality", "batches", "size", "temporal_samples",
+})
+# Animation hint only; doesn't change the rendered visual.
+_XFORM_COSMETIC_ATTRS: frozenset[str] = frozenset({"animate"})
 
 # Pyr3 AutoRoute GPU-safety: variations whose f32 denominator cancels at
 # ±π/2 (or n*π/2) — tan/sec/csc/cot family + hyperbolic siblings.
@@ -83,12 +108,16 @@ def parse_flame(content: bytes, gen: int, sheep_id: int) -> dict:
 
     Returns a record dict. Genomes get the full structural breakdown;
     animations get `frame_count` only; corrupt files get an `error` field.
+    Every record (including corrupt) carries `thumb_hash` (str | None) —
+    the canonical sha1 of the file's first <flame> element, used by pyr3
+    to dedupe identical-looking thumbnails. None for corrupt files.
     """
     rec: dict = {
         "id": f"{gen}/{sheep_id:05d}",
         "gen": gen,
         "sheep_id": sheep_id,
         "byte_size": len(content),
+        "thumb_hash": None,
     }
     if not content:
         rec.update(kind="corrupt", valid=False, error="zero-byte")
@@ -98,6 +127,13 @@ def parse_flame(content: bytes, gen: int, sheep_id: int) -> dict:
     if not stripped:
         rec.update(kind="corrupt", valid=False, error="empty-after-decl")
         return rec
+
+    # v0.7: compute thumb_hash from the first <flame> element regardless of
+    # downstream genome/animation routing. Single wrapper-parse handles the
+    # bare `<flame>`, multi-flame, and `<get>` envelope shapes uniformly.
+    first_flame = _extract_first_flame(stripped)
+    if first_flame is not None:
+        rec["thumb_hash"] = _canonical_flame_hash(first_flame)
 
     try:
         root = ET.fromstring(stripped)
@@ -137,6 +173,56 @@ def parse_flame(content: bytes, gen: int, sheep_id: int) -> dict:
         return _index_animation(rec, stripped)
     rec.update(kind="corrupt", valid=False, error=f"no-flame-in-{root.tag}")
     return rec
+
+
+def _extract_first_flame(stripped: bytes):
+    """Return the first <flame> ET element from `stripped` flam3 bytes, or None.
+
+    Wraps the content in a synthetic root so both bare `<flame>` and multi-flame
+    forms (and `<get>...</get>` envelopes) parse uniformly. Returns None on any
+    parse failure or absence of `<flame>` — matching what corrupt records get.
+    """
+    try:
+        wrapper = ET.fromstring(b"<sheep>" + stripped + b"</sheep>")
+    except (ET.ParseError, DefusedXmlException):
+        return None
+    return wrapper.find(".//flame")
+
+
+def _canonical_flame_hash(flame) -> str:
+    """SHA-1 hex of the canonicalized `<flame>` element.
+
+    Strips cosmetic attrs (see _FLAME_COSMETIC_ATTRS) and xform animation
+    hints (_XFORM_COSMETIC_ATTRS); sorts attrs alphabetically; preserves
+    xform document order (chaos array is positional). Two files whose
+    first flame differs ONLY in cosmetic/render-quality attrs hash equal.
+    """
+    return hashlib.sha1(
+        _canonical_serialize(flame, _FLAME_COSMETIC_ATTRS).encode("utf-8")
+    ).hexdigest()
+
+
+def _canonical_serialize(elem, cosmetic_attrs: frozenset[str]) -> str:
+    """Stable string form of an ET element: attrs sorted, cosmetic attrs dropped,
+    children in document order, recursive. Used by _canonical_flame_hash."""
+    parts: list[str] = [f"<{elem.tag}"]
+    for k in sorted(elem.attrib):
+        if k in cosmetic_attrs:
+            continue
+        parts.append(f' {k}="{elem.attrib[k]}"')
+    children = list(elem)
+    text = (elem.text or "").strip()
+    if not children and not text:
+        parts.append("/>")
+        return "".join(parts)
+    parts.append(">")
+    if text:
+        parts.append(text)
+    child_cosmetic = _XFORM_COSMETIC_ATTRS
+    for child in children:
+        parts.append(_canonical_serialize(child, child_cosmetic))
+    parts.append(f"</{elem.tag}>")
+    return "".join(parts)
 
 
 def _index_genome(rec: dict, root) -> dict:
@@ -337,6 +423,44 @@ def _index_animation(rec: dict, raw: bytes) -> dict:
     return rec
 
 
+def _stamp_thumb_representatives(records: list[dict]) -> None:
+    """Mutate records to set `is_thumb_representative` (bool) on every record.
+
+    Exactly one record per distinct thumb_hash gets True — among
+    ``kind == "genome"`` records only. Animations and corrupt records
+    always get False because pyr3's genome-only chunked bake (see
+    chunk.py:build_chunks_tar) doesn't load them; deduping across them
+    would silently hide standalone-genome thumbnails behind animation
+    records pyr3 never reads.
+
+    Pick rules within the genome candidates of a hash group:
+      1. Lowest sheep_id.
+      2. Tie-break across gens: lowest gen.
+
+    Animation files still carry thumb_hash (useful for "what does this
+    animation share a thumbnail with?" queries via the SKILL.md trace
+    recipe) — they just can't be representatives.
+    """
+    rep_index_by_hash: dict[str, int] = {}
+    for idx, rec in enumerate(records):
+        rec["is_thumb_representative"] = False
+        if rec.get("kind") != "genome":
+            continue
+        h = rec.get("thumb_hash")
+        if h is None:
+            continue
+        prior_idx = rep_index_by_hash.get(h)
+        if prior_idx is None:
+            rep_index_by_hash[h] = idx
+            continue
+        prior = records[prior_idx]
+        # Lower tuple wins.
+        if (rec["gen"], rec["sheep_id"]) < (prior["gen"], prior["sheep_id"]):
+            rep_index_by_hash[h] = idx
+    for idx in rep_index_by_hash.values():
+        records[idx]["is_thumb_representative"] = True
+
+
 def _f(s: str) -> float:
     try:
         return float(s)
@@ -405,10 +529,10 @@ def build_index(
 ) -> dict:
     """Walk the corpus, parse each flam3, emit ``index.json`` + ``INDEX.md``.
 
-    v0.6 ``index.json`` envelope::
+    v0.7 ``index.json`` envelope::
 
         {
-          "_schema_version": 6,
+          "_schema_version": 7,
           "_build_date": "YYYY-MM-DD",
           "genomes": [<record>, ...]
         }
@@ -417,14 +541,19 @@ def build_index(
     (``has_hyper_trig``, ``has_edisc``, ``max_abs_affine_coef``,
     ``xform_count_post_symmetry``, ``has_density_estimator``) plus the
     v0.5 additions (``has_nan_camera`` / ``has_nan_in_xforms``,
-    always-present ``symmetry_kind`` (``int | null``), ``has_xaos``)
-    and the v0.6 additions: ``version`` (provenance; the renderer that
-    produced the genome) and the tone-map family ``gamma`` /
-    ``vibrancy`` / ``estimator_minimum`` / ``estimator_curve``
-    (effective values, flam3 defaults when absent).
+    always-present ``symmetry_kind`` (``int | null``), ``has_xaos``),
+    the v0.6 additions (``version`` provenance + the tone-map family
+    ``gamma`` / ``vibrancy`` / ``estimator_minimum`` / ``estimator_curve``,
+    effective values with flam3 defaults when absent), and the v0.7
+    additions: ``thumb_hash`` (sha1 of the canonicalized first ``<flame>``
+    — equal across files that render the same thumbnail) and
+    ``is_thumb_representative`` (true on exactly one record per distinct
+    ``thumb_hash`` AMONG ``kind=="genome"`` records; pyr3 filters on this
+    for the distinct-flame view of its genome-only bake).
 
     Returns a summary dict (total / genomes / animations / corrupt /
-    variations distinct count) — useful for callers / tests / CLI.
+    variations distinct count / distinct thumbs) — useful for callers /
+    tests / CLI.
     """
     if build_date is None:
         build_date = datetime.now(tz=timezone.utc).date()
@@ -434,6 +563,8 @@ def build_index(
         rec = parse_flame(content, gen, sheep_id)
         rec["sealed"] = sealed
         records.append(rec)
+
+    _stamp_thumb_representatives(records)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     index_json = out_dir / "index.json"
@@ -461,6 +592,9 @@ def build_index(
         "animations": sum(1 for r in records if r["kind"] == "animation"),
         "corrupt": sum(1 for r in records if r["kind"] == "corrupt"),
         "distinct_variations": len(var_hist),
+        "distinct_thumbs": sum(
+            1 for r in records if r.get("is_thumb_representative")
+        ),
     }
 
 
@@ -651,6 +785,27 @@ def _render_markdown(records: list[dict]) -> str:
     )
     L.append("")
 
+    # Distinct thumbnails (v0.7) — scoped to the kind=="genome" subset
+    # because that's what pyr3's genome-only chunked bake actually loads.
+    n_genome = sum(1 for r in records if r["kind"] == "genome")
+    distinct_thumbs = sum(1 for r in records if r.get("is_thumb_representative"))
+    L.append("## 🖼️ Distinct thumbnails (v0.7)")
+    L.append("")
+    if n_genome:
+        dupes = n_genome - distinct_thumbs
+        reduction = (dupes / n_genome) * 100 if n_genome else 0
+        L.append(
+            f"{distinct_thumbs:,} distinct visuals among {n_genome:,} "
+            f"`kind == \"genome\"` files ({dupes:,} byte-equal duplicates "
+            f"collapsed; {reduction:.2f}% reduction). "
+            "Animations and corrupt records still carry `thumb_hash` "
+            "(useful for trace queries) but are never representatives — "
+            "pyr3's genome-only bake doesn't load them."
+        )
+    else:
+        L.append("(no genome flames in this corpus)")
+    L.append("")
+
     L.append("## 🛡️ Pyr3 AutoRoute GPU-safety fields (v0.4+)")
     L.append("")
     L.append(
@@ -743,15 +898,20 @@ def _render_markdown(records: list[dict]) -> str:
     L.append("## 🛠️ Query recipes")
     L.append("")
     L.append(
-        "**v0.6 schema note:** `index.json` is an envelope "
+        "**v0.7 schema note:** `index.json` is an envelope "
         "`{_schema_version, _build_date, genomes: [...]}`. Recipes use "
         "`.genomes[]` as the iterator. **Default filter:** "
         "`kind == \"genome\"` — exclude animations + corrupt. "
         "v0.5 added `has_nan_camera` / `has_nan_in_xforms`, made "
         "`symmetry_kind` always-present (`int | null`), renamed "
-        "`has_chaos` → `has_xaos`. **v6** adds `version` (renderer "
+        "`has_chaos` → `has_xaos`. v6 added `version` (renderer "
         "provenance) and the tone-map family `gamma` / `vibrancy` / "
-        "`estimator_minimum` / `estimator_curve`."
+        "`estimator_minimum` / `estimator_curve`. **v7** adds "
+        "`thumb_hash` (sha1 of the canonicalized first `<flame>` — "
+        "equal across files that render the same thumbnail) and "
+        "`is_thumb_representative` (true on exactly one record per "
+        "distinct `thumb_hash`; filter on this for pyr3's "
+        "distinct-flame view)."
     )
     L.append("")
     L.append("Check schema version + build date:")
@@ -792,6 +952,16 @@ def _render_markdown(records: list[dict]) -> str:
     L.append("Inspect one flame in full:")
     L.append("```")
     L.append('jq \'.genomes[] | select(.id == "244/00016")\' index.json')
+    L.append("```")
+    L.append("")
+    L.append("**v0.7 distinct-flame view** — one record per visually-unique thumbnail (the canonical filter for pyr3's deduped gallery):")  # noqa: E501
+    L.append("```")
+    L.append("jq '.genomes[] | select(.is_thumb_representative)' index.json")
+    L.append("```")
+    L.append("")
+    L.append("Find every file that shares a given thumb_hash (e.g. what 169/05140 dedupes against):")  # noqa: E501
+    L.append("```")
+    L.append('jq -r \'.genomes | (map(select(.id == "169/05140")) | .[0].thumb_hash) as $h | .[] | select(.thumb_hash == $h) | .id\' index.json')  # noqa: E501
     L.append("```")
     L.append("")
     L.append("Regenerate: `sheep-fold index` (overwrites `index.json` + `INDEX.md`).")

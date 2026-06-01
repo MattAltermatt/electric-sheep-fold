@@ -284,12 +284,16 @@ class TestBuildIndex:
         assert summary["animations"] == 1
         assert summary["corrupt"] == 1
         assert summary["distinct_variations"] == 2  # linear + julia
+        # v0.7: distinct_thumbs counts records flagged is_thumb_representative.
+        # Only kind=="genome" records can be reps; ANIMATION is excluded.
+        # GENOME_LINEAR is the only genome → 1 rep.
+        assert summary["distinct_thumbs"] == 1
 
         index_path = out_dir / "index.json"
         assert index_path.exists()
         envelope = json.loads(index_path.read_text())
-        # v0.6 envelope
-        assert envelope["_schema_version"] == 6
+        # v0.7 envelope
+        assert envelope["_schema_version"] == 7
         assert isinstance(envelope["_build_date"], str)
         records = envelope["genomes"]
         assert len(records) == 3
@@ -455,7 +459,7 @@ class TestPyr3AutoRouteFields:
         assert rec["has_density_estimator"] is False
 
 
-class TestIndexSchemaV6:
+class TestIndexSchemaV7:
     def test_envelope_has_schema_version_and_build_date(self, tmp_path: Path):
         corpus = tmp_path / "corpus"
         (corpus / "247" / "00000").mkdir(parents=True)
@@ -466,7 +470,7 @@ class TestIndexSchemaV6:
         build_index(corpus, out_dir, build_date=date(2026, 5, 23))
 
         env = json.loads((out_dir / "index.json").read_text())
-        assert env["_schema_version"] == INDEX_SCHEMA_VERSION == 6
+        assert env["_schema_version"] == INDEX_SCHEMA_VERSION == 7
         assert env["_build_date"] == "2026-05-23"
         assert "genomes" in env
         assert isinstance(env["genomes"], list)
@@ -481,14 +485,14 @@ class TestIndexSchemaV6:
         assert len(env["_build_date"]) == 10
         assert env["_build_date"][4] == "-"
 
-    def test_schema_version_is_v6(self, tmp_path: Path):
-        """Explicit v0.6 schema-version assertion against an empty corpus."""
+    def test_schema_version_is_v7(self, tmp_path: Path):
+        """Explicit v0.7 schema-version assertion against an empty corpus."""
         corpus = tmp_path / "corpus"
         corpus.mkdir()
         out_dir = tmp_path / "out"
         build_index(corpus, out_dir)
         data = json.loads((out_dir / "index.json").read_text())
-        assert data["_schema_version"] == 6
+        assert data["_schema_version"] == 7
 
 
 # ----- v0.5 malformation flags + symmetry_kind null + has_xaos rename --------
@@ -606,3 +610,190 @@ class TestIndexV6RichnessFields:
         assert rec["vibrancy"] == 1.0
         assert rec["estimator_minimum"] == 0.0
         assert rec["estimator_curve"] == 0.4
+
+
+# ----- v0.7 thumb_hash + is_thumb_representative ----------------------------
+#
+# Electric Sheep .flam3 files are animation segments — a 1-keyframe file is a
+# "static" sheep; a 2-keyframe file morphs from genome A (time=0) to B (t=128).
+# Adjacent animation segments share keyframes, so the SAME starting genome can
+# appear as the thumbnail of multiple sheep. v0.7's thumb_hash canonicalizes
+# the first <flame> and pyr3 dedupes thumbnails by it.
+
+# Same first flame as a single-flame file; cosmetic attrs differ (nick/url
+# stripped before hashing) → same thumb_hash.
+GENOME_LINEAR_COSMETIC_DIFF = (
+    b'<?xml version="1.0"?>'
+    b'<flame name="DIFFERENT" nick="bob" url="http://other.example" '
+    b'size="640 480" brightness="4" parents="9999">'
+    b'  <xform weight="1" linear="1" coefs="1 0 0 1 0 0"/>'
+    b'  <xform weight="0.5" julia="1" coefs="1 0 0 1 0 0"/>'
+    b'</flame>'
+)
+# Animation whose time=0 keyframe is byte-equivalent to GENOME_LINEAR's flame.
+GENOME_LINEAR_AS_ANIMATION_START = (
+    b'<flame time="0" name="frameA" size="640 480" brightness="4">'
+    b'  <xform weight="1" linear="1" coefs="1 0 0 1 0 0"/>'
+    b'  <xform weight="0.5" julia="1" coefs="1 0 0 1 0 0"/>'
+    b'</flame>'
+    b'<flame time="128" name="frameB" size="640 480" brightness="4">'
+    b'  <xform weight="1" spherical="1" coefs="1 0 0 1 0 0"/>'
+    b'</flame>'
+)
+
+
+class TestThumbHash:
+    def test_genome_has_thumb_hash(self):
+        rec = parse_flame(GENOME_LINEAR, 248, 100)
+        assert isinstance(rec["thumb_hash"], str)
+        assert len(rec["thumb_hash"]) == 40  # sha1 hex
+
+    def test_animation_has_thumb_hash(self):
+        rec = parse_flame(ANIMATION, 244, 42746)
+        assert rec["kind"] == "animation"
+        assert isinstance(rec["thumb_hash"], str)
+        assert len(rec["thumb_hash"]) == 40
+
+    def test_corrupt_has_none_thumb_hash(self):
+        rec = parse_flame(b"", 248, 0)
+        assert rec["kind"] == "corrupt"
+        assert rec["thumb_hash"] is None
+
+    def test_cosmetic_attrs_dont_change_hash(self):
+        """Two files that render identically must hash identically even when
+        nick/url/name/parents and other cosmetic attrs differ."""
+        a = parse_flame(GENOME_LINEAR, 248, 100)
+        b = parse_flame(GENOME_LINEAR_COSMETIC_DIFF, 248, 101)
+        assert a["thumb_hash"] == b["thumb_hash"]
+
+    def test_animation_start_matches_static_genome(self):
+        """An animation's time=0 keyframe should hash equal to a single-flame
+        sheep that IS that keyframe (the original motivating case: 169/05140
+        and 169/05142 from this corpus both render the Hallucinaut cloud)."""
+        static = parse_flame(GENOME_LINEAR, 169, 5140)
+        anim = parse_flame(GENOME_LINEAR_AS_ANIMATION_START, 169, 5142)
+        assert static["thumb_hash"] == anim["thumb_hash"]
+
+
+class TestThumbRepresentative:
+    """Tests for the `is_thumb_representative` post-build pass. Scope is the
+    kind=="genome" subset (matching what pyr3's genome-only bake loads).
+    Animations / corrupt always get False. Tie-break within the genome subset:
+    1. lowest sheep_id
+    2. lowest gen
+    """
+
+    def test_exactly_one_rep_per_hash(self, tmp_path: Path):
+        """Three files sharing a thumb_hash, two of them genomes → exactly one
+        rep among the genomes. The animation hashes equal but is never a rep."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "169" / "00000-00099.zip",
+            169,
+            {
+                5140: GENOME_LINEAR,                       # genome
+                5141: GENOME_LINEAR_COSMETIC_DIFF,         # genome, same hash
+                5142: GENOME_LINEAR_AS_ANIMATION_START,    # animation, same hash
+            },
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        reps = [r for r in records if r["is_thumb_representative"]]
+        assert len(reps) == 1
+        assert reps[0]["kind"] == "genome"
+        # Lowest sheep_id within the genome candidates wins.
+        assert reps[0]["sheep_id"] == 5140
+
+    def test_animations_are_never_representatives(self, tmp_path: Path):
+        """Even when an animation is the ONLY file with a given thumb_hash,
+        it is never a representative — pyr3 doesn't load animations from
+        the genome-only bake."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "169" / "00000-00099.zip",
+            169,
+            {
+                5142: GENOME_LINEAR_AS_ANIMATION_START,    # animation, no genome twin
+            },
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        reps = [r for r in records if r["is_thumb_representative"]]
+        assert len(reps) == 0
+        # The animation still has a thumb_hash (useful for trace queries),
+        # just not a rep flag.
+        anim = next(r for r in records if r["sheep_id"] == 5142)
+        assert anim["kind"] == "animation"
+        assert anim["thumb_hash"] is not None
+        assert anim["is_thumb_representative"] is False
+
+    def test_lowest_id_wins_among_same_kind(self, tmp_path: Path):
+        """Two genomes tied on hash → lowest sheep_id wins."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "169" / "00000-00099.zip",
+            169,
+            {
+                5140: GENOME_LINEAR,
+                5141: GENOME_LINEAR_COSMETIC_DIFF,         # same hash
+            },
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        reps = [r for r in records if r["is_thumb_representative"]]
+        assert len(reps) == 1
+        assert reps[0]["sheep_id"] == 5140
+
+    def test_lowest_gen_wins_across_gens(self, tmp_path: Path):
+        """Two genomes tied on hash and (modulo gen) on id → lowest gen wins."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "169" / "00000-00099.zip",
+            169,
+            {5140: GENOME_LINEAR},
+        )
+        _make_sealed_zip(
+            corpus / "165" / "00000-00099.zip",
+            165,
+            {5140: GENOME_LINEAR},
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        reps = [r for r in records if r["is_thumb_representative"]]
+        assert len(reps) == 1
+        assert reps[0]["gen"] == 165
+
+    def test_distinct_hashes_each_get_a_rep(self, tmp_path: Path):
+        """Two files with DIFFERENT hashes → both are representatives."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "169" / "00000-00099.zip",
+            169,
+            {5140: GENOME_LINEAR, 5141: GENOME_RICH},
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        reps = [r for r in records if r["is_thumb_representative"]]
+        assert len(reps) == 2
+
+    def test_corrupt_records_are_not_representatives(self, tmp_path: Path):
+        """Corrupt records (thumb_hash=None) never get the rep flag, even when
+        they're the only entries."""
+        corpus = tmp_path / "corpus"
+        _make_sealed_zip(
+            corpus / "248" / "00000-00099.zip",
+            248,
+            {1: b"", 2: b"<html>broken</html>"},
+        )
+        out_dir = tmp_path / "out"
+        build_index(corpus, out_dir)
+        records = json.loads((out_dir / "index.json").read_text())["genomes"]
+        for r in records:
+            assert r["kind"] == "corrupt"
+            assert r["is_thumb_representative"] is False
+            assert r["thumb_hash"] is None

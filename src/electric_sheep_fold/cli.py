@@ -155,7 +155,8 @@ def index(
         f"\nindexed {summary['total']:,} flames "
         f"({summary['genomes']:,} genome · {summary['animations']:,} animation "
         f"· {summary['corrupt']:,} corrupt) · "
-        f"{summary['distinct_variations']} distinct variations"
+        f"{summary['distinct_variations']} distinct variations · "
+        f"{summary['distinct_thumbs']:,} distinct thumbnails"
     )
     typer.echo(f"wrote {out_dir / 'index.json'}")
     typer.echo(f"wrote {out_dir / 'INDEX.md'}")
